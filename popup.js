@@ -18,27 +18,51 @@ function weeklyReset(iso) {
   return 'resets ' + new Date(iso).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 }
 
+function formatUpdatedAt(timestamp) {
+  if (!timestamp) return '';
+  return `Last updated: ${new Date(timestamp).toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })}`;
+}
+
+function isExpired(resetsAt) {
+  const resetTime = Date.parse(resetsAt || '');
+  return !Number.isFinite(resetTime) || resetTime <= Date.now();
+}
+
+function renderLimit(prefix, limit, resetText) {
+  const pct = document.getElementById(`${prefix}-pct`);
+  const bar = document.getElementById(`${prefix}-bar`);
+  const reset = document.getElementById(`${prefix}-reset`);
+
+  if (!limit || isExpired(limit.resets_at)) {
+    pct.textContent = '!';
+    pct.style.color = '#666';
+    bar.style.width = '100%';
+    bar.style.backgroundColor = '#3a3a3f';
+    reset.textContent = limit ? 'limit window expired' : 'no cached limit';
+    return;
+  }
+
+  const percentage = Math.round(limit.utilization ?? 0);
+  pct.textContent = percentage + '%';
+  pct.style.color = '#ccc';
+  bar.style.width = Math.min(percentage, 100) + '%';
+  bar.style.backgroundColor = barColor(percentage);
+  reset.textContent = resetText;
+}
+
 function render(usage) {
   document.getElementById('error').style.display = 'none';
 
   const s = usage.five_hour;
   const w = usage.seven_day;
 
-  if (s) {
-    const p = Math.round(s.utilization ?? 0);
-    document.getElementById('s-pct').textContent = p + '%';
-    document.getElementById('s-bar').style.width = Math.min(p, 100) + '%';
-    document.getElementById('s-bar').style.backgroundColor = barColor(p);
-    document.getElementById('s-reset').textContent = timeUntil(s.resets_at);
-  }
-
-  if (w) {
-    const p = Math.round(w.utilization ?? 0);
-    document.getElementById('w-pct').textContent = p + '%';
-    document.getElementById('w-bar').style.width = Math.min(p, 100) + '%';
-    document.getElementById('w-bar').style.backgroundColor = barColor(p);
-    document.getElementById('w-reset').textContent = weeklyReset(w.resets_at);
-  }
+  renderLimit('s', s, timeUntil(s?.resets_at));
+  renderLimit('w', w, weeklyReset(w?.resets_at));
 }
 
 function showError(msg) {
@@ -50,21 +74,12 @@ function showError(msg) {
 }
 
 async function load() {
-  const { usage, error } = await chrome.storage.local.get(['usage', 'error', 'lastFetch']);
+  const { usage, lastFetch } = await chrome.storage.local.get(['usage', 'lastFetch']);
   if (usage) render(usage);
-  if (error && !usage) showError(error);
+  document.getElementById('error').textContent = usage
+    ? `${formatUpdatedAt(lastFetch)}\nSend a message to Claude to check usage limits`
+    : 'No cached usage yet\nSend a message to Claude to check usage limits';
+  document.getElementById('error').style.display = 'block';
 }
 
-async function refresh() {
-  const btn = document.getElementById('reload');
-  btn.classList.add('spinning');
-  btn.disabled = true;
-  const res = await chrome.runtime.sendMessage({ type: 'refresh' });
-  if (res.success) render(res.usage);
-  else showError(res.error);
-  btn.classList.remove('spinning');
-  btn.disabled = false;
-}
-
-document.getElementById('reload').addEventListener('click', refresh);
-load().then(refresh);
+load();
