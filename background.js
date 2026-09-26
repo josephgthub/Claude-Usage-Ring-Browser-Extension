@@ -1,91 +1,123 @@
-async function fetchUsage(fromCache = false) {
-  if (fromCache) {
-    const { usage } = await chrome.storage.local.get('usage');
-    if (usage) return { success: true, usage };
-    //if no cache, fall through to fetch
-  }
-  try {
-    const orgRes = await fetch('https://claude.ai/api/organizations', { credentials: 'include' });
-    if (!orgRes.ok) throw new Error('Not logged in');
-    const orgs = await orgRes.json();
-    const org = orgs.find(o => o.capabilities?.includes('chat'));
-    if (!org) throw new Error('No org found');
-
-    const usageRes = await fetch(`https://claude.ai/api/organizations/${org.uuid}/usage`, { credentials: 'include' });
-    if (!usageRes.ok) throw new Error('Failed to fetch usage');
-    const usage = await usageRes.json();
-
-    const { fetchCount = 0 } = await chrome.storage.local.get('fetchCount');
-    await chrome.storage.local.set({ usage, lastFetch: Date.now(), error: null, fetchCount: fetchCount + 1 });
-    return { success: true, usage };
-  } catch (e) {
-    await chrome.storage.local.set({ error: e.message });
-    return { success: false, error: e.message };
-  }
-}
-
-chrome.runtime.onInstalled.addListener(() => fetchUsage());
-chrome.runtime.onStartup.addListener(() => fetchUsage());
-
 chrome.runtime.onMessage.addListener((msg, _, sendResponse) => {
-  if (msg.type === 'refresh') {
-    fetchUsage().then(sendResponse);
-    return true;
+  if (msg.type === 'sseUsage') {
+    if (msg.usage) {
+      console.log('[Claude Usage] background received SSE usage', msg.usage);
+      chrome.storage.local.set({ usage: msg.usage, lastFetch: Date.now() });
+    }
+    return false;
   }
 });
 
-// Fetch usage data and send it to the content script
-async function sendUsageToContentScript(tabId) {
-  const { success, usage } = await fetchUsage(); //use this if getting old cache data
-  // const { success, usage } = await fetchUsage(true);
-  if (!success) {
-    console.error('Failed to fetch usage:', error);
-    return;
-  }
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' || !tab.url?.includes('claude.ai')) return;
 
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: (usage) => {
-        // Update the tooltip with actual reset time
-        const tooltip = document.querySelector('.claude-usage-ring div');
-        if (tooltip) {
-          const s = usage.five_hour;
-          if (s) {
-            const h = Math.floor((new Date(s.resets_at) - new Date()) / 3600000);
-            const m = Math.floor(((new Date(s.resets_at) - new Date()) % 3600000) / 60000);
-            tooltip.textContent = `Resets in ${h}h ${m}m`;
-          }
-        }
+      world: 'MAIN',
+      func: () => {
+        if (window.__claudeUsageSseHookInstalled) return;
+        window.__claudeUsageSseHookInstalled = true;
+        console.log('[Claude Usage] SSE fetch hook installed');
 
-        // Render the actual usage value
-        const svg = document.querySelector('.claude-usage-ring svg');
-        if (svg) {
-          const s = usage.five_hour;
-          if (s) {
-            const p = Math.round(s.utilization ?? 0);
-            render(p);
+        const isCompletionUrl = (url) => /^https?:\/\/claude\.ai\/api\/organizations\/[^/]+\/chat_conversations\/[^/]+\/(retry_)?completion$/.test(url.split('?')[0]);
+        const prevFetch = window.fetch.bind(window);
+
+        const parseMessageLimit = (messageLimit) => {
+          if (!messageLimit?.windows) return null;
+
+          const normalizeWindow = (win) => {
+            if (!win || typeof win.resets_at !== 'number') return null;
+            const util = typeof win.utilization === 'number' ? win.utilization : 0;
+            return {
+              utilization: Math.min(100, Math.max(0, Math.round((util > 1 ? util / 100 : util) * 100))),
+              resets_at: new Date(win.resets_at * 1000).toISOString(),
+            };
+          };
+
+          const usage = {
+            five_hour: normalizeWindow(messageLimit.windows['5h'] || messageLimit.windows['5H']),
+            seven_day: normalizeWindow(messageLimit.windows['7d'] || messageLimit.windows['7D']),
+          };
+
+          return usage.five_hour || usage.seven_day ? usage : null;
+        };
+
+        window.fetch = async (...args) => {
+          const response = await prevFetch(...args);
+          let url;
+          try {
+            const input = args[0];
+            url = typeof input === 'string' ? input : input?.url || '';
+            if (url.startsWith('/')) url = 'https://claude.ai' + url;
+          } catch (e) {
+            return response;
           }
-        }
+
+          if (!isCompletionUrl(url)) return response;
+          console.log('[Claude Usage] completion response intercepted', response.status, response.headers.get('content-type'));
+
+          // Never await the clone here. Awaiting clone.text() would hold up the original fetch
+          // promise until the entire SSE response finished, disabling Claude's word-by-word UI.
+          void (async () => {
+            try {
+              const reader = response.clone().body?.getReader();
+              if (!reader) return;
+
+              const decoder = new TextDecoder();
+              let buffer = '';
+              let capturedChars = 0;
+
+              const inspectRecord = (record) => {
+                for (const line of record.split(/\r?\n/)) {
+                  if (!line.startsWith('data:')) continue;
+                  try {
+                    const payload = JSON.parse(line.slice(5).trim());
+                    const messageLimit = payload?.message_limit || payload;
+                    const usage = parseMessageLimit(messageLimit);
+                    if (usage) {
+                      console.log('[Claude Usage] usage found in SSE', usage);
+                      window.postMessage({ type: 'claudeUsageTrackerStream', messageLimit, usage }, '*');
+                    }
+                  } catch (e) {
+                    // ignore malformed SSE payloads
+                  }
+                }
+              };
+
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  buffer += decoder.decode();
+                  if (buffer.trim()) inspectRecord(buffer);
+                  break;
+                }
+
+                buffer += decoder.decode(value, { stream: true });
+                capturedChars += value.byteLength;
+                let boundary;
+                while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+                  inspectRecord(buffer.slice(0, boundary));
+                  buffer = buffer.slice(boundary + 2);
+                }
+              }
+
+              console.log('[Claude Usage] completion stream inspected', capturedChars, 'bytes');
+            } catch (e) {
+              console.warn('[Claude Usage] SSE inspection failed', e);
+            }
+          })();
+
+          return response;
+        };
       },
-      args: [usage],
+    });
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content.js'],
     });
   } catch (e) {
-    console.error('Failed to execute script:', e);
-  }
-}
-
-// Listen for tab updates to detect Claude.ai tabs
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete' && tab.url?.includes('claude.ai')) {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content.js'],
-      });
-      sendUsageToContentScript(tabId);
-    } catch (e) {
-      console.error('Failed to inject content script:', e);
-    }
+    console.error('Failed to inject content script:', e);
   }
 });
