@@ -1,9 +1,5 @@
 (function() {
-  // Guard against multiple injections
-  if (window.__claudeUsageInjected) {
-    console.log('Claude Usage: script already injected');
-    return;
-  }
+  if (window.__claudeUsageInjected) return;
   window.__claudeUsageInjected = true;
 
   const RING_SELECTOR = '.claude-usage-ring';
@@ -11,239 +7,299 @@
 
   let observerStarted = false;
   let currentRing = null;
-  const AUTO_FETCH = 1; // set to 0 to disable auto-fetch
+  let pendingUsage = null;
 
-function getButton() {
-  return document.querySelector(BUTTON_SELECTOR);
-}
+  function getButton() {
+    return document.querySelector(BUTTON_SELECTOR);
+  }
 
-function getRing() {
-  return document.querySelector(RING_SELECTOR);
-}
+  function getRing() {
+    return document.querySelector(RING_SELECTOR);
+  }
 
-function updateTooltipText(tooltip, resetsAt, is_fetch_failed) {
-  if (!tooltip) return;
-  if (is_fetch_failed == 0) {
-    if (!resetsAt) {
-      tooltip.textContent = `Resets in ?h ?m`;
+  function isExpired(resetsAt) {
+    const resetTime = Date.parse(resetsAt || '');
+    return !Number.isFinite(resetTime) || resetTime <= Date.now();
+  }
+
+  function updateTooltipText(tooltip, resetsAt, isExpiredSession) {
+    if (!tooltip) return;
+    if (isExpiredSession) {
+      tooltip.textContent = 'Send a message to Claude to check usage limits';
       return;
     }
+
     const resetDate = new Date(resetsAt);
     if (isNaN(resetDate)) {
-      tooltip.textContent = `Resets in ?h ?m`;
+      tooltip.textContent = '';
       return;
     }
+
     const diff = resetDate - new Date();
     const h = Math.floor(diff / 3600000);
     const m = Math.floor((diff % 3600000) / 60000);
     tooltip.textContent = `Resets in ${h}h ${m}m`;
-  } else {
-    tooltip.textContent = `Failed to fetch`;
-  }
-}
-
-function createRing() {
-  const wrapper = document.createElement('div');
-  wrapper.className = 'claude-usage-ring';
-  wrapper.style.cssText = 'position:relative;flex-shrink:0;cursor:pointer;display:inline-flex;align-items:center;justify-content:center';
-
-  const tooltip = document.createElement('div');
-  tooltip.textContent = 'Resets in ?h ?m';
-  tooltip.style.cssText = `
-    position:absolute;top:calc(100% + 6px);left:50%;transform:translateX(-50%);
-    background:#2c2c2a;color:#fff;font-size:11px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;
-    white-space:nowrap;padding:4px 8px;border-radius:6px;pointer-events:none;
-    opacity:0;transition:opacity 0.15s ease;z-index:9999;
-    border:0.5px solid #444441;
-  `;
-
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 28 28');
-  svg.setAttribute('width', '26');
-  svg.setAttribute('height', '26');
-  svg.style.cssText = 'transition:transform 0.15s ease,opacity 0.15s ease';
-
-  let isLoading = false;
-  let spinAngle = 0;
-  let spinFrame = null;
-
-  function stopSpin() {
-    if (spinFrame) {
-      cancelAnimationFrame(spinFrame);
-      spinFrame = null;
-    }
   }
 
-  function setLoading() {
-    isLoading = true;
-    const r = 11;
-    const cx = 14;
-    const cy = 14;
-    const circ = 2 * Math.PI * r;
+  function createRing() {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'claude-usage-ring';
+    wrapper.style.cssText = 'position:relative;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;cursor:default!important';
 
-    svg.innerHTML = `
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--bg-200,#e5e2d9)" stroke-width="2.5"/>
-      <circle id="claude-arc" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#d85a30" stroke-width="2.5"
-        stroke-dasharray="${circ * 0.25} ${circ * 0.75}" stroke-linecap="round"/>
-      <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
-        font-size="10" font-weight="600" fill="#aaaaaa"
-        font-family="-apple-system,BlinkMacSystemFont,sans-serif">?</text>
+    const tooltip = document.createElement('div');
+    tooltip.textContent = '';
+    tooltip.style.cssText = `
+      position:fixed;top:0;left:0;
+      background:#2c2c2a;color:#fff;font-size:11px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+      white-space:nowrap;width:max-content;max-width:calc(100vw - 24px);overflow:hidden;
+      text-align:center;line-height:1.35;padding:6px 10px;border-radius:6px;pointer-events:none;
+      opacity:0;transition:opacity 0.15s ease;z-index:9999;
+      border:0.5px solid #444441;cursor:default!important;
     `;
 
-    const arc = svg.querySelector('#claude-arc');
-    spinAngle = 0;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 28 28');
+    svg.setAttribute('width', '26');
+    svg.setAttribute('height', '26');
+    svg.style.cssText = 'transition:transform 0.15s ease,opacity 0.15s ease;cursor:default!important';
 
-    function spin() {
-      spinAngle = (spinAngle + 4) % 360;
-      arc.setAttribute('transform', `rotate(${spinAngle} ${cx} ${cy})`);
-      spinFrame = requestAnimationFrame(spin);
+    function positionTooltip() {
+      const ringRect = wrapper.getBoundingClientRect();
+      const tooltipRect = tooltip.getBoundingClientRect();
+      const gap = 8;
+      const roomBelow = window.innerHeight - ringRect.bottom;
+      const placeBelow = roomBelow >= tooltipRect.height + gap;
+      const preferredTop = placeBelow
+        ? ringRect.bottom + gap
+        : ringRect.top - tooltipRect.height - gap;
+      const top = Math.min(
+        Math.max(8, preferredTop),
+        Math.max(8, window.innerHeight - tooltipRect.height - 8)
+      );
+      const left = Math.min(
+        Math.max(12, ringRect.left + (ringRect.width - tooltipRect.width) / 2),
+        window.innerWidth - tooltipRect.width - 12
+      );
+
+      tooltip.style.top = `${Math.max(8, top)}px`;
+      tooltip.style.left = `${left}px`;
     }
 
-    spin();
-  }
+    function render(value) {
+      const r = 11;
+      const cx = 14;
+      const cy = 14;
+      const circ = 2 * Math.PI * r;
 
-  function render(value) {
-    stopSpin();
-    isLoading = false;
-    const r = 11;
-    const cx = 14;
-    const cy = 14;
-    const circ = 2 * Math.PI * r;
-    const fill = (value / 100) * circ;
-
-    svg.innerHTML = `
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#555555" stroke-width="2.5" stroke-opacity="0.4"/>
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#d85a30" stroke-width="2.5"
-        stroke-dasharray="${fill} ${circ}" stroke-linecap="round"
-        transform="rotate(-90 ${cx} ${cy})"/>
-      <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
-        font-size="9.5" font-weight="600" fill="#aaaaaa"
-        font-family="-apple-system,BlinkMacSystemFont,sans-serif">${value}</text>
-    `;
-  }
-
-  function reload() {
-    setLoading();
-    chrome.runtime.sendMessage({ type: 'refresh' }, (response) => {
-      if (response && response.success) {
-        const usage = response.usage.five_hour;
-        render(Math.round(usage.utilization ?? 0));
-        updateTooltipText(tooltip, usage.resets_at,0);
-      } else {
-        render('!');
-        updateTooltipText(tooltip, null,1);
+      if (value === '!') {
+        svg.innerHTML = `
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#555555" stroke-width="2.5" stroke-opacity="0.4"/>
+          <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
+            font-size="12" font-weight="600" fill="#aaaaaa"
+            font-family="-apple-system,BlinkMacSystemFont,sans-serif">!</text>
+        `;
+        return;
       }
+
+      const fill = (value / 100) * circ;
+
+      svg.innerHTML = `
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#555555" stroke-width="2.5" stroke-opacity="0.4"/>
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#d85a30" stroke-width="2.5"
+          stroke-dasharray="${fill} ${circ}" stroke-linecap="round"
+          transform="rotate(-90 ${cx} ${cy})"/>
+        <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
+          font-size="9.5" font-weight="600" fill="#aaaaaa"
+          font-family="-apple-system,BlinkMacSystemFont,sans-serif">${value}</text>
+      `;
+    }
+
+    function animateReload(duration = 500, onComplete) {
+      const r = 11;
+      const cx = 14;
+      const cy = 14;
+      const circ = 2 * Math.PI * r;
+      const startedAt = performance.now();
+
+      svg.innerHTML = `
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--bg-200,#e5e2d9)" stroke-width="2.5"/>
+        <circle id="claude-reload-arc" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#d85a30" stroke-width="2.5"
+          stroke-dasharray="${circ * 0.25} ${circ * 0.75}" stroke-linecap="round"/>
+        <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
+          font-size="10" font-weight="600" fill="#aaaaaa"
+          font-family="-apple-system,BlinkMacSystemFont,sans-serif">?</text>
+      `;
+
+      const arc = svg.querySelector('#claude-reload-arc');
+      const animate = (now) => {
+        const progress = Math.min(1, (now - startedAt) / duration);
+        arc.setAttribute('transform', `rotate(${Math.round(progress * 360)} ${cx} ${cy})`);
+        if (progress < 1) {
+          requestAnimationFrame(animate);
+        } else if (onComplete) {
+          onComplete();
+        }
+      };
+
+      requestAnimationFrame(animate);
+    }
+
+    wrapper.addEventListener('mouseenter', () => {
+      tooltip.style.opacity = '1';
+      svg.style.transform = 'scale(1.15)';
+      requestAnimationFrame(positionTooltip);
+    });
+    wrapper.addEventListener('mouseleave', () => {
+      tooltip.style.opacity = '0';
+      svg.style.transform = 'scale(1)';
+    });
+    wrapper.appendChild(svg);
+    document.body.appendChild(tooltip);
+
+    return { wrapper, render, animateReload, tooltip };
+  }
+
+  function insertRing() {
+    if (getRing()) return;
+
+    const btn = getButton();
+    if (!btn?.parentElement) return;
+
+    const ring = createRing();
+    currentRing = ring;
+    btn.parentElement.insertAdjacentElement('afterend', ring.wrapper);
+
+    chrome.storage.local.get(['usage', 'lastFetch'], (result) => {
+      const session = result.usage?.five_hour;
+      if (!session || isExpired(session.resets_at)) {
+        ring.render('!');
+        updateTooltipText(ring.tooltip, session?.resets_at, true);
+        return;
+      }
+
+      ring.render(Math.round(session.utilization ?? 0));
+      updateTooltipText(ring.tooltip, session.resets_at, false);
     });
   }
 
-  setLoading();
-
-  wrapper.addEventListener('mouseenter', () => {
-    tooltip.style.opacity = '1';
-    if (!isLoading) svg.style.transform = 'scale(1.15)';
-  });
-  wrapper.addEventListener('mouseleave', () => {
-    tooltip.style.opacity = '0';
-    svg.style.transform = 'scale(1)';
-  });
-  wrapper.addEventListener('mousedown', () => {
-    if (isLoading) return;
-    svg.style.opacity = '0.5';
-    svg.style.transform = 'scale(0.9)';
-  });
-  wrapper.addEventListener('mouseup', () => {
-    if (isLoading) return;
-    svg.style.opacity = '1';
-    svg.style.transform = 'scale(1.15)';
-    reload();
-  });
-
-  wrapper.appendChild(tooltip);
-  wrapper.appendChild(svg);
-
-  return { wrapper, render, tooltip, reload };
-}
-
-function insertRing() {
-  if (getRing()) return;
-
-  const btn = getButton();
-  if (!btn?.parentElement) return;
-
-  const ring = createRing();
-  currentRing = ring;
-  btn.parentElement.insertAdjacentElement('afterend', ring.wrapper);
-
-  chrome.runtime.sendMessage({ type: 'refresh' }, (response) => {
-    if (response && response.success) {
-      const usage = response.usage.five_hour;
-      ring.render(Math.round(usage.utilization ?? 0));
-      updateTooltipText(ring.tooltip, usage.resets_at,0);
-    } else {
-      ring.render('!');
-      updateTooltipText(tooltip, null,1);
-    }
-  });
-}
-
-function ensureRing() {
-  if (!getRing()) {
-    insertRing();
+  function ensureRing() {
+    if (!getRing()) insertRing();
   }
-}
 
-function insertRingWithoutFetch() {
-  if (getRing()) return;
+  function insertRingWithoutFetch() {
+    if (getRing()) return;
 
-  const btn = getButton();
-  if (!btn?.parentElement) return;
+    const btn = getButton();
+    if (!btn?.parentElement) return;
 
-  const ring = createRing();
-  currentRing = ring;
-  btn.parentElement.insertAdjacentElement('afterend', ring.wrapper);
+    const ring = createRing();
+    currentRing = ring;
+    btn.parentElement.insertAdjacentElement('afterend', ring.wrapper);
 
-  // Get last cached value from storage instead of fetching
-  chrome.storage.local.get(['usage'], (result) => {
-    if (result.usage) {
-      const usage = result.usage.five_hour;
-      ring.render(Math.round(usage.utilization ?? 0));
-      updateTooltipText(ring.tooltip, usage.resets_at,0);
+    chrome.storage.local.get(['usage', 'lastFetch'], (result) => {
+      const session = result.usage?.five_hour;
+      if (!session || isExpired(session.resets_at)) {
+        ring.render('!');
+        updateTooltipText(ring.tooltip, session?.resets_at, true);
+        return;
+      }
+
+      ring.render(Math.round(session.utilization ?? 0));
+      updateTooltipText(ring.tooltip, session.resets_at, false);
+    });
+  }
+
+  function applyUsageMessage(data) {
+    const usage = data?.usage || (data?.messageLimit ? (() => {
+      const messageLimit = data.messageLimit;
+      const windows = messageLimit?.windows || {};
+      const fiveHour = windows['5h'] || windows['5H'];
+      const sevenDay = windows['7d'] || windows['7D'];
+
+      const normalize = (win) => {
+        if (!win || typeof win.resets_at !== 'number') return null;
+        const util = typeof win.utilization === 'number' ? win.utilization : 0;
+        return {
+          utilization: win.status === 'exceeded_limit'
+            ? 100
+            : Math.min(100, Math.max(0, Math.round((util > 1 ? util / 100 : util) * 100))),
+          resets_at: new Date(win.resets_at * 1000).toISOString(),
+        };
+      };
+
+      return { five_hour: normalize(fiveHour), seven_day: normalize(sevenDay) };
+    })() : null);
+
+    if (!usage) return;
+
+    console.log('[Claude Usage] content received SSE usage', usage);
+
+    pendingUsage = usage;
+    chrome.runtime.sendMessage({ type: 'sseUsage', usage });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+
+    if (event.data?.type === 'claudeUsageTrackerStream' && (event.data.usage || event.data.messageLimit)) {
+      console.log('[Claude Usage] content received stream event');
+      applyUsageMessage(event.data);
+      return;
+    }
+
+    if (event.data?.type === 'claudeUsageSse' && event.data.usage) {
+      console.log('[Claude Usage] content received legacy SSE event');
+      applyUsageMessage(event.data);
     }
   });
-}
 
-function startObserver() {
-  if (observerStarted || window.__claudeUsageObserverStarted) return;
-  observerStarted = true;
-  window.__claudeUsageObserverStarted = true;
+  function startObserver() {
+    if (observerStarted || window.__claudeUsageObserverStarted) return;
+    observerStarted = true;
+    window.__claudeUsageObserverStarted = true;
 
-  const observer = new MutationObserver(() => {
-    if (!getRing()) {
-      insertRingWithoutFetch();
-    }
-  });
+    const observer = new MutationObserver(() => {
+      if (!getRing()) insertRingWithoutFetch();
+    });
 
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
 
-  let wasGenerating = false;
-  const responseObserver = new MutationObserver(() => {
-    const stopBtn = document.querySelector('button[aria-label="Stop response"]');
+    let responseWasActive = false;
+    const responseObserver = new MutationObserver(() => {
+      const stopButton = document.querySelector('button[aria-label="Stop response"]');
 
-    if (stopBtn && !wasGenerating) {
-      console.log("✅ Response started");
-      wasGenerating = true;
-    }
+      if (stopButton) {
+        responseWasActive = true;
+        return;
+      }
 
-    if (!stopBtn && wasGenerating) {
-      console.log("🏁 Response ended");
-      wasGenerating = false;
-      if (AUTO_FETCH === 1 && currentRing) currentRing.reload();
-    }
-  });
+      if (!responseWasActive) return;
+      responseWasActive = false;
 
-  responseObserver.observe(document.body, { childList: true, subtree: true });
-}
+      // Claude removes this button when generation ends. Delay painting the new value until the
+      // short reload animation completes so each response has a visible completion transition.
+      if (!currentRing) return;
+      currentRing.animateReload(500, () => {
+        chrome.storage.local.get(['usage'], (result) => {
+          const usage = pendingUsage || result.usage;
+          const session = usage?.five_hour;
+          if (!session || !currentRing) return;
+          if (isExpired(session.resets_at)) {
+            currentRing.render('!');
+            updateTooltipText(currentRing.tooltip, session.resets_at, true);
+          } else {
+            currentRing.render(Math.round(session.utilization ?? 0));
+            updateTooltipText(currentRing.tooltip, session.resets_at, false);
+          }
+          pendingUsage = null;
+        });
+      });
+    });
 
-ensureRing();
-startObserver();
+    responseObserver.observe(document.body, { childList: true, subtree: true });
+
+  }
+
+  ensureRing();
+  startObserver();
 })();
