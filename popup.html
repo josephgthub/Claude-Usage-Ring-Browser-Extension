@@ -30,26 +30,6 @@
     text-transform: uppercase;
   }
 
-  .reload-btn {
-    background: none;
-    border: 1px solid #2a2a2e;
-    color: #666;
-    cursor: pointer;
-    padding: 4px 8px;
-    border-radius: 4px;
-    font-size: 13px;
-    transition: all 0.2s;
-    font-family: inherit;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 24px;
-  }
-  .reload-btn:hover { border-color: #555; color: #ccc; }
-  .reload-btn.spinning svg { animation: spin 0.7s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
   .block {
     margin-bottom: 18px;
   }
@@ -101,9 +81,10 @@
 
   .error {
     font-size: 11px;
-    color: #e05c5c;
+    color: #888;
     text-align: center;
     padding: 10px 0;
+    white-space: pre-line;
   }
 
   .footer {
@@ -118,11 +99,6 @@
 
 <div class="header">
   <span class="title">Claude Usage</span>
-  <button class="reload-btn" id="reload">
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <path d="M 18.5 5.4 L 14 6 M 21 12 a 9 9 0 0 1 -9 9 a 9 9 0 0 1 -9 -9 a 9 9 0 0 1 9 -9 c 2.5 0 4.8 0.9 6.5 2.4 L 17 1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-  </button>
 </div>
 
 <div id="content">
