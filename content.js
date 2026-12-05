@@ -125,7 +125,7 @@
       const startedAt = performance.now();
 
       svg.innerHTML = `
-        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--bg-200,#e5e2d9)" stroke-width="2.5"/>
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#555555" stroke-width="2.5" stroke-opacity="0.4"/>
         <circle id="claude-reload-arc" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#d85a30" stroke-width="2.5"
           stroke-dasharray="${circ * 0.25} ${circ * 0.75}" stroke-linecap="round"/>
         <text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central"
